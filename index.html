@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CS Pixel Shooter - Boss Edition</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #1a1a1a;
+            font-family: 'Courier New', Courier, monospace;
+        }
+        canvas {
+            display: block;
+            cursor: crosshair;
+        }
+        #ui-overlay {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #00ff00;
+            text-shadow: 2px 2px 2px #000;
+            pointer-events: none;
+            user-select: none;
+            width: calc(100% - 40px);
+        }
+        #boss-ui {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            width: 300px;
+            display: none;
+            text-align: center;
+        }
+        .hp-bar-bg {
+            width: 100%;
+            height: 10px;
+            background: #333;
+            border: 1px solid #ff0000;
+            margin-top: 5px;
+        }
+        #boss-hp-fill {
+            width: 100%;
+            height: 100%;
+            background: #ff0000;
+            transition: width 0.2s;
+        }
+        #game-over {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(0, 0, 0, 0.85);
+            padding: 2rem;
+            border: 2px solid #00ff00;
+            border-radius: 8px;
+            text-align: center;
+            display: none;
+            z-index: 100;
+        }
+        .btn {
+            background: #00ff00;
+            color: black;
+            padding: 10px 20px;
+            border: none;
+            cursor: pointer;
+            font-weight: bold;
+            margin-top: 15px;
+            transition: all 0.2s;
+        }
+        .btn:hover {
+            background: #00cc00;
+            transform: scale(1.05);
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-overlay">
+        <div class="flex justify-between items-start">
+            <div>
+                <div class="text-2xl mb-1">血量: <span id="hp">100</span>%</div>
+                <div class="text-2xl mb-1">分數: <span id="score">0</span></div>
+                <div class="text-xs opacity-70">WASD 移動 | 滑鼠左鍵射擊</div>
+            </div>
+        </div>
+    </div>
+
+    <div id="boss-ui">
+        <div class="text-red-500 font-bold text-xl uppercase tracking-widest">BOSS 入侵</div>
+        <div class="hp-bar-bg">
+            <div id="boss-hp-fill"></div>
+        </div>
+    </div>
+
+    <div id="game-over">
+        <h1 class="text-4xl text-red-500 font-bold mb-4">任務失敗</h1>
+        <p class="text-xl text-white mb-4">最終得分: <span id="final-score">0</span></p>
+        <button class="btn" onclick="resetGame()">重新部署</button>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <script>
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        const hpEl = document.getElementById('hp');
+        const scoreEl = document.getElementById('score');
+        const gameOverEl = document.getElementById('game-over');
+        const finalScoreEl = document.getElementById('final-score');
+        const bossUi = document.getElementById('boss-ui');
+        const bossHpFill = document.getElementById('boss-hp-fill');
+
+        // 遊戲狀態
+        let gameState = {
+            score: 0,
+            health: 100,
+            isGameOver: false,
+            lastSpawn: 0,
+            spawnRate: 1500,
+            nextBossScore: 200,
+            isBossActive: false
+        };
+
+        // 玩家資料
+        const player = {
+            x: 0,
+            y: 0,
+            size: 20,
+            speed: 4,
+            angle: 0,
+            keys: {}
+        };
+
+        let bullets = [];
+        let enemyBullets = []; // 魔王彈幕
+        let enemies = [];
+        let boss = null;
+        let particles = [];
+        let walls = [];
+
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+            if (walls.length === 0) createMap();
+        }
+
+        function createMap() {
+            walls = [
+                {x: 200, y: 200, w: 100, h: 200},
+                {x: 600, y: 100, w: 300, h: 50},
+                {x: 800, y: 400, w: 50, h: 200},
+                {x: 300, y: 500, w: 200, h: 40}
+            ];
+            player.x = canvas.width / 2;
+            player.y = canvas.height / 2;
+        }
+
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playSound(type) {
+            const oscillator = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            oscillator.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            if (type === 'shoot') {
+                oscillator.type = 'square';
+                oscillator.frequency.setValueAtTime(150, audioCtx.currentTime);
+                oscillator.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + 0.1);
+                gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+                oscillator.start();
+                oscillator.stop(audioCtx.currentTime + 0.1);
+            } else if (type === 'hit') {
+                oscillator.type = 'sawtooth';
+                oscillator.frequency.setValueAtTime(100, audioCtx.currentTime);
+                gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
+                oscillator.start();
+                oscillator.stop(audioCtx.currentTime + 0.1);
+            } else if (type === 'boss') {
+                oscillator.type = 'sine';
+                oscillator.frequency.setValueAtTime(60, audioCtx.currentTime);
+                oscillator.frequency.linearRampToValueAtTime(30, audioCtx.currentTime + 0.5);
+                gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+                gain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 0.5);
+                oscillator.start();
+                oscillator.stop(audioCtx.currentTime + 0.5);
+            }
+        }
+
+        window.addEventListener('keydown', e => player.keys[e.key.toLowerCase()] = true);
+        window.addEventListener('keyup', e => player.keys[e.key.toLowerCase()] = false);
+        window.addEventListener('mousemove', e => {
+            player.angle = Math.atan2(e.clientY - player.y, e.clientX - player.x);
+        });
+        window.addEventListener('mousedown', () => {
+            if (gameState.isGameOver) return;
+            shoot();
+        });
+        window.addEventListener('resize', resize);
+
+        function shoot() {
+            playSound('shoot');
+            const speed = 12;
+            bullets.push({
+                x: player.x + Math.cos(player.angle) * 20,
+                y: player.y + Math.sin(player.angle) * 20,
+                vx: Math.cos(player.angle) * speed,
+                vy: Math.sin(player.angle) * speed,
+                life: 100
+            });
+            for(let i=0; i<3; i++) createParticle(player.x + Math.cos(player.angle) * 20, player.y + Math.sin(player.angle) * 20, '#ffff00');
+        }
+
+        function createParticle(x, y, color) {
+            particles.push({
+                x, y, 
+                vx: (Math.random() - 0.5) * 6,
+                vy: (Math.random() - 0.5) * 6,
+                life: 1,
+                color
+            });
+        }
+
+        function spawnEnemy() {
+            if (gameState.isBossActive) return; // 魔王戰期間暫停小兵生成
+            const side = Math.floor(Math.random() * 4);
+            let x, y;
+            if (side === 0) { x = -50; y = Math.random() * canvas.height; }
+            else if (side === 1) { x = canvas.width + 50; y = Math.random() * canvas.height; }
+            else if (side === 2) { x = Math.random() * canvas.width; y = -50; }
+            else { x = Math.random() * canvas.width; y = canvas.height + 50; }
+
+            enemies.push({
+                x, y,
+                speed: 1.5 + Math.random() * 1.5,
+                hp: 2,
+                maxHp: 2,
+                size: 18
+            });
+        }
+
+        function spawnBoss() {
+            gameState.isBossActive = true;
+            bossUi.style.display = 'block';
+            playSound('boss');
+            
+            boss = {
+                x: canvas.width / 2,
+                y: -100,
+                targetY: 150,
+                size: 60,
+                hp: 50,
+                maxHp: 50,
+                speed: 1,
+                attackCooldown: 0,
+                angle: 0
+            };
+        }
+
+        function checkCollision(x, y, size) {
+            for (let wall of walls) {
+                if (x + size > wall.x && x - size < wall.x + wall.w &&
+                    y + size > wall.y && y - size < wall.y + wall.h) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        function update() {
+            if (gameState.isGameOver) return;
+
+            // 玩家移動
+            let nextX = player.x;
+            let nextY = player.y;
+            if (player.keys['w']) nextY -= player.speed;
+            if (player.keys['s']) nextY += player.speed;
+            if (player.keys['a']) nextX -= player.speed;
+            if (player.keys['d']) nextX += player.speed;
+
+            if (!checkCollision(nextX, player.y, player.size)) player.x = nextX;
+            if (!checkCollision(player.x, nextY, player.size)) player.y = nextY;
+
+            player.x = Math.max(player.size, Math.min(canvas.width - player.size, player.x));
+            player.y = Math.max(player.size, Math.min(canvas.height - player.size, player.y));
+
+            // 更新玩家子彈
+            bullets = bullets.filter(b => {
+                b.x += b.vx;
+                b.y += b.vy;
+                b.life--;
+
+                if (checkCollision(b.x, b.y, 2)) return false;
+
+                // 檢查魔王碰撞
+                if (boss) {
+                    const distBoss = Math.hypot(boss.x - b.x, boss.y - b.y);
+                    if (distBoss < boss.size) {
+                        boss.hp--;
+                        bossHpFill.style.width = (boss.hp / boss.maxHp * 100) + '%';
+                        for(let i=0; i<3; i++) createParticle(b.x, b.y, '#ff0');
+                        return false;
+                    }
+                }
+
+                // 檢查小兵碰撞
+                for (let e of enemies) {
+                    const dist = Math.hypot(e.x - b.x, e.y - b.y);
+                    if (dist < e.size) {
+                        e.hp--;
+                        for(let i=0; i<3; i++) createParticle(b.x, b.y, '#f00');
+                        return false;
+                    }
+                }
+                return b.life > 0;
+            });
+
+            // 更新魔王彈幕
+            enemyBullets = enemyBullets.filter(eb => {
+                eb.x += eb.vx;
+                eb.y += eb.vy;
+                const dist = Math.hypot(player.x - eb.x, player.y - eb.y);
+                if (dist < player.size + 5) {
+                    gameState.health -= 5;
+                    hpEl.innerText = Math.max(0, Math.ceil(gameState.health));
+                    if (gameState.health <= 0) endGame();
+                    return false;
+                }
+                return eb.x > -50 && eb.x < canvas.width + 50 && eb.y > -50 && eb.y < canvas.height + 50;
+            });
+
+            // 更新魔王邏輯
+            if (boss) {
+                // 進場動畫
+                if (boss.y < boss.targetY) boss.y += 2;
+                
+                // 緩慢跟隨玩家 X 軸
+                boss.x += (player.x - boss.x) * 0.01;
+                
+                // 攻擊邏輯
+                boss.attackCooldown++;
+                if (boss.attackCooldown > 60) {
+                    // 發射扇形彈幕
+                    const baseAngle = Math.atan2(player.y - boss.y, player.x - boss.x);
+                    for (let i = -2; i <= 2; i++) {
+                        const angle = baseAngle + (i * 0.2);
+                        enemyBullets.push({
+                            x: boss.x,
+                            y: boss.y,
+                            vx: Math.cos(angle) * 5,
+                            vy: Math.sin(angle) * 5
+                        });
+                    }
+                    boss.attackCooldown = 0;
+                }
+
+                if (boss.hp <= 0) {
+                    for(let i=0; i<50; i++) createParticle(boss.x, boss.y, '#ff0');
+                    gameState.score += 200;
+                    scoreEl.innerText = gameState.score;
+                    gameState.nextBossScore += 500;
+                    gameState.isBossActive = false;
+                    boss = null;
+                    bossUi.style.display = 'none';
+                    playSound('boss');
+                }
+            }
+
+            // 更新小兵
+            enemies.forEach(e => {
+                const angle = Math.atan2(player.y - e.y, player.x - e.x);
+                let vx = Math.cos(angle) * e.speed;
+                let vy = Math.sin(angle) * e.speed;
+                if (!checkCollision(e.x + vx, e.y, e.size)) e.x += vx;
+                if (!checkCollision(e.x, e.y + vy, e.size)) e.y += vy;
+
+                const dist = Math.hypot(player.x - e.x, player.y - e.y);
+                if (dist < player.size + e.size) {
+                    gameState.health -= 0.5;
+                    hpEl.innerText = Math.max(0, Math.ceil(gameState.health));
+                    if (gameState.health <= 0) endGame();
+                }
+            });
+
+            enemies = enemies.filter(e => {
+                if (e.hp <= 0) {
+                    gameState.score += 10;
+                    scoreEl.innerText = gameState.score;
+                    playSound('hit');
+                    return false;
+                }
+                return true;
+            });
+
+            // 檢查是否生成 Boss
+            if (!gameState.isBossActive && gameState.score >= gameState.nextBossScore) {
+                spawnBoss();
+            }
+
+            // 更新粒子
+            particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.life -= 0.02; });
+            particles = particles.filter(p => p.life > 0);
+
+            // 生成小兵
+            const now = Date.now();
+            if (!gameState.isBossActive && now - gameState.lastSpawn > gameState.spawnRate) {
+                spawnEnemy();
+                gameState.lastSpawn = now;
+                gameState.spawnRate = Math.max(400, gameState.spawnRate * 0.99);
+            }
+        }
+
+        function draw() {
+            ctx.fillStyle = '#1a1a1a';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // 畫牆壁
+            ctx.fillStyle = '#444';
+            walls.forEach(w => ctx.fillRect(w.x, w.y, w.w, w.h));
+
+            // 畫粒子
+            particles.forEach(p => {
+                ctx.globalAlpha = p.life;
+                ctx.fillStyle = p.color;
+                ctx.fillRect(p.x, p.y, 3, 3);
+            });
+            ctx.globalAlpha = 1.0;
+
+            // 畫玩家
+            ctx.save();
+            ctx.translate(player.x, player.y);
+            ctx.rotate(player.angle);
+            ctx.fillStyle = '#3498db';
+            ctx.beginPath(); ctx.arc(0, 0, player.size, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = '#333';
+            ctx.fillRect(15, -5, 20, 10);
+            ctx.restore();
+
+            // 畫魔王
+            if (boss) {
+                ctx.save();
+                ctx.translate(boss.x, boss.y);
+                // 呼吸效果
+                const scale = 1 + Math.sin(Date.now() * 0.005) * 0.05;
+                ctx.scale(scale, scale);
+                ctx.fillStyle = '#c0392b';
+                ctx.shadowBlur = 20; ctx.shadowColor = 'red';
+                ctx.beginPath(); ctx.arc(0, 0, boss.size, 0, Math.PI * 2); ctx.fill();
+                // 魔王的眼睛
+                ctx.fillStyle = 'white';
+                ctx.fillRect(-20, -10, 10, 10); ctx.fillRect(10, -10, 10, 10);
+                ctx.restore();
+                ctx.shadowBlur = 0;
+            }
+
+            // 畫小兵
+            enemies.forEach(e => {
+                ctx.fillStyle = '#e74c3c';
+                ctx.beginPath(); ctx.arc(e.x, e.y, e.size, 0, Math.PI * 2); ctx.fill();
+            });
+
+            // 畫子彈
+            ctx.fillStyle = '#f1c40f';
+            bullets.forEach(b => {
+                ctx.beginPath(); ctx.arc(b.x, b.y, 3, 0, Math.PI * 2); ctx.fill();
+            });
+
+            // 畫敵方彈幕
+            ctx.fillStyle = '#e67e22';
+            enemyBullets.forEach(eb => {
+                ctx.beginPath(); ctx.arc(eb.x, eb.y, 5, 0, Math.PI * 2); ctx.fill();
+            });
+
+            requestAnimationFrame(() => {
+                update();
+                draw();
+            });
+        }
+
+        function endGame() {
+            gameState.isGameOver = true;
+            gameOverEl.style.display = 'block';
+            finalScoreEl.innerText = gameState.score;
+        }
+
+        function resetGame() {
+            gameState = {
+                score: 0,
+                health: 100,
+                isGameOver: false,
+                lastSpawn: 0,
+                spawnRate: 1500,
+                nextBossScore: 200,
+                isBossActive: false
+            };
+            hpEl.innerText = '100';
+            scoreEl.innerText = '0';
+            gameOverEl.style.display = 'none';
+            bossUi.style.display = 'none';
+            bullets = [];
+            enemyBullets = [];
+            enemies = [];
+            particles = [];
+            boss = null;
+            player.x = canvas.width / 2;
+            player.y = canvas.height / 2;
+        }
+
+        resize();
+        draw();
+    </script>
+</body>
+</html>
